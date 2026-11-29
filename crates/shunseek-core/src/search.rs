@@ -68,9 +68,10 @@ pub struct SearchHit {
     pub tier: u8,
 }
 
-/// 匹配档位常量：全等 12 > 去扩展名全等 / 首字母全等 / 全拼全等 11 >
+/// 匹配档位常量：查询词记忆置顶 13 > 全等 12 > 去扩展名全等 / 首字母全等 / 全拼全等 11 >
 /// 名字前缀 / 通配整名 10 > 首字母前缀 9 > 词首 / 目录本身 8 >
 /// 全拼前缀 7 > 子串 / 通配窗口 6 > 首字母子串 5 > 全拼子串 4 > 子序列 3。
+pub const TIER_QUERY_PREFERRED: u8 = 13;
 pub const TIER_EXACT: u8 = 12;
 pub const TIER_EXACT_STEM: u8 = 11;
 pub const TIER_PREFIX: u8 = 10;
@@ -494,7 +495,11 @@ impl<'a> SearchEngine<'a> {
         if cancelled.load(Ordering::Relaxed) {
             return Vec::new();
         }
-        let first_total: usize = locals.iter().map(|l| l.len()).sum();
+        let first_total: usize = locals
+            .iter()
+            .flat_map(|l| l.iter())
+            .filter(|h| !h.demoted)
+            .count();
 
         // ---- 全拼通道（v0.1.8 第三通道，对齐原版口径）----
         // 仅当前两通道（名字 + 首字母）命中总数 < limit 时才扫全拼
@@ -536,7 +541,11 @@ impl<'a> SearchEngine<'a> {
             }
         }
 
-        let combined_total: usize = locals.iter().map(|l| l.len()).sum();
+        let combined_total: usize = locals
+            .iter()
+            .flat_map(|l| l.iter())
+            .filter(|h| !h.demoted)
+            .count();
         if combined_total < FUZZY_FILL_THRESHOLD
             && pq.name_q.chars().count() >= 2
             && !pq.dir_only
@@ -567,6 +576,27 @@ impl<'a> SearchEngine<'a> {
         let mut all: Vec<SearchHit> = Vec::with_capacity(total);
         for l in locals {
             all.extend(l);
+        }
+        if let Some(u) = self.usage {
+            for h in &mut all {
+                let idx = h.index as usize;
+                let full = self.store.full_path(idx);
+                if u.is_query_preferred(query, &full) {
+                    h.tier = TIER_QUERY_PREFERRED;
+                    h.score += 100.0;
+                    h.demoted = false;
+                } else if matches!(
+                    self.store.category(idx),
+                    Category::App | Category::Shortcut
+                ) && u.boost(&full) > 0.0
+                    && h.tier >= TIER_PINYIN_PREFIX
+                    && h.tier < TIER_EXACT_STEM
+                {
+                    // 用过的常用应用/快捷方式在前缀/缩写命中时适度提权，
+                    // 越过未用过的普通零碎前缀文件。
+                    h.tier = TIER_EXACT_STEM;
+                }
+            }
         }
         let store = self.store;
         sort_truncate(&mut all, limit, |i| {
@@ -1152,41 +1182,76 @@ impl<'a> SearchEngine<'a> {
         if looks_like_hash_orig(name) {
             score -= 30.0;
         }
+        let lower_name = name.to_lowercase();
+        let is_aux = lower_name.ends_with(".dll")
+            || lower_name.ends_with(".sys")
+            || lower_name.ends_with(".mui")
+            || lower_name.ends_with(".tmp")
+            || lower_name.starts_with("unins")
+            || lower_name.starts_with("卸载");
+        if is_aux {
+            score -= 25.0;
+        } else if lower_name.ends_with(".docx")
+            || lower_name.ends_with(".xlsx")
+            || lower_name.ends_with(".pptx")
+            || lower_name.ends_with(".pdf")
+            || lower_name.ends_with(".md")
+        {
+            score += 4.0;
+        }
         if let Some(u) = self.usage {
             score += u.boost(&full_path);
         }
-        (score, junk_penalty(name, &full_path) > 0.0)
+        (score, is_aux || junk_penalty(name, &full_path) > 0.0)
     }
 }
 
-/// 词首判定（原版 WordStart 口径）：命中点前一字符是分隔符
-///（空格 / - / _ / · / ( / （ / .），或前一字是汉字而命中字不是
-/// 汉字。注意原版**没有**驼峰规则——"ShunSeek" 里 Seek 不是词首
-///（与 v0.1.5 前的 Rust 私规不同，v0.1.8 起按原版）。
+/// 词首判定：命中点前一字符是分隔符（空格 / - / _ / · / ( / （ / .）、
+/// 前一字是汉字而命中字不是汉字，或英文驼峰边界（小写/数字 → 大写）。
 fn is_word_start(prev: Option<char>, cur: char) -> bool {
     match prev {
         None => true,
         Some(p) => {
             matches!(p, ' ' | '-' | '_' | '·' | '(' | '（' | '.')
                 || (is_cjk(p) && !is_cjk(cur))
+                || ((p.is_ascii_lowercase() || p.is_ascii_digit()) && cur.is_ascii_uppercase())
         }
     }
 }
 
-/// 路径惩罚（原版 PathPenalty）：完整路径中 '\\' 数（深度）超 3
-/// 后每层 −3、封顶 −15；含 \AppData\ −6；含 \$Recycle.Bin\ −10。
+/// 路径评分调整：保留原有深度与系统目录惩罚，新增常用个人目录正向加权
+/// 与开发依赖/构建垃圾目录重罚。
 fn path_penalty(full_path: &str) -> f32 {
     let mut penalty = 0.0f32;
     let depth = full_path.matches('\\').count() as i32;
     if depth > 3 {
         penalty -= ((depth - 3) * 3).min(15) as f32;
     }
-    let lower = full_path.to_lowercase();
+    let lower = full_path.to_lowercase().replace('/', "\\");
     if lower.contains("\\appdata\\") {
         penalty -= 6.0;
     }
     if lower.contains("\\$recycle.bin\\") {
         penalty -= 10.0;
+    }
+    // 常用工作区 / 启动区正向加分
+    if lower.contains("\\desktop\\") {
+        penalty += 8.0;
+    } else if lower.contains("\\start menu\\") || lower.contains("\\开始菜单\\") {
+        penalty += 6.0;
+    } else if lower.contains("\\documents\\") {
+        penalty += 5.0;
+    } else if lower.contains("\\downloads\\") {
+        penalty += 4.0;
+    }
+    // 工程依赖与构建产物目录重罚
+    if lower.contains("\\node_modules\\")
+        || lower.contains("\\.git\\")
+        || lower.contains("\\__pycache__\\")
+        || lower.contains("\\target\\debug\\")
+        || lower.contains("\\target\\release\\")
+    {
+        penalty -= 25.0;
     }
     penalty
 }
@@ -1384,6 +1449,9 @@ const JUNK_PATH_SEGMENTS: &[&str] = &[
     "\\gpucache\\",
     "\\radium\\",
     "\\xwechat\\",
+    "\\node_modules\\",
+    "\\.git\\",
+    "\\__pycache__\\",
 ];
 
 /// v0.1.5 降权：哈希名 −60，垃圾路径 −40，两项可叠加。
@@ -1602,10 +1670,8 @@ mod tests {
 
     #[test]
     fn match_tiers_ordering() {
-        // v0.1.9 档位主键排序：全等 seek（12）> 首字母全等 s-e-e-k
-        //（11，首字母串恰为 "seek"）> 前缀 seektool（10）> 子串
-        // aseekb / ShunSeek（6，档内按分：aseekb 命中位 1 扣 0.1
-        // 略胜 ShunSeek 命中位 4 扣 0.4；原版无驼峰词首规则）。
+        // 档位主键排序：全等 seek（12）> 首字母全等 s-e-e-k（11）>
+        // 前缀 seektool（10）> 驼峰词首 ShunSeek（8）> 普通子串 aseekb（6）。
         let store = store_of(&[
             ("s-e-e-k", "C:\\x", Category::Other),
             ("aseekb", "C:\\x", Category::Other),
@@ -1618,9 +1684,23 @@ mod tests {
         let got = names(&store, &hits);
         assert_eq!(
             got,
-            vec!["seek", "s-e-e-k", "seektool", "aseekb", "ShunSeek"],
+            vec!["seek", "s-e-e-k", "seektool", "ShunSeek", "aseekb"],
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn query_preferred_boosts_to_top() {
+        let store = store_of(&[
+            ("wx.txt", "C:\\x", Category::Document),
+            ("微信.lnk", "C:\\ProgramData\\Start Menu", Category::Shortcut),
+        ]);
+        let mut usage = UsageStore::load(None);
+        usage.record_query_use("wx", "C:\\ProgramData\\Start Menu\\微信.lnk");
+        let engine = SearchEngine::new(&store, Some(&usage));
+        let hits = engine.search("wx", None, 100, &AtomicBool::new(false));
+        assert_eq!(store.name(hits[0].index as usize), "微信.lnk");
+        assert_eq!(hits[0].tier, TIER_QUERY_PREFERRED);
     }
 
     #[test]

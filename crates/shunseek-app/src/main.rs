@@ -1963,6 +1963,8 @@ struct ResultRow {
 /// 不折叠，display 与 rows 一一对应。
 #[derive(Clone)]
 enum DisplayRow {
+    /// 列表模式分区头（不可选中）。
+    Section(&'static str),
     Single { row: usize, indent: bool },
     Group {
         /// 展开状态键："type:{类型名}" 或 "low"。
@@ -2670,7 +2672,7 @@ impl ShunSeekApp {
                         return;
                     }
                     let started = Instant::now();
-                    let rows: Vec<ResultRow>;
+                    let mut rows: Vec<ResultRow>;
                     {
                         let store_arc = lock_rec(&store).clone();
                         let store_g = &*store_arc;
@@ -2781,6 +2783,26 @@ impl ShunSeekApp {
                                     }
                                 })
                                 .collect();
+                            // 同名应用/快捷方式/可执行文件去重：只保留排在最前的第一项，
+                            // 其余同名副本（如桌面与开始菜单重复的 .lnk 或安装目录 .exe）
+                            // 降为低优先并归入底部折叠组，避免前排被同一软件刷屏。
+                            let mut seen_app_stems: HashSet<String> = HashSet::new();
+                            for r in &mut rows {
+                                if matches!(
+                                    r.category,
+                                    Category::App | Category::Shortcut | Category::Executable
+                                ) {
+                                    let stem = match r.name.rfind('.') {
+                                        Some(p) if p > 0 => &r.name[..p],
+                                        _ => r.name.as_str(),
+                                    }
+                                    .to_lowercase();
+                                    if !seen_app_stems.insert(stem) {
+                                        r.demoted = true;
+                                        r.importance = Importance::Low;
+                                    }
+                                }
+                            }
                         }
                     }
                     if cancel.load(Ordering::SeqCst) {
@@ -3155,6 +3177,7 @@ impl ShunSeekApp {
         {
             let mut u = lock_rec(&self.usage);
             u.record_use(&row.path);
+            u.record_query_use(&self.query, &row.path);
             let _ = u.save();
         }
         // v0.1.22：默认不再藏窗（打开即消失被用户判为 bug），
@@ -3182,7 +3205,7 @@ impl ShunSeekApp {
         match self.display.get(idx).cloned() {
             Some(DisplayRow::Group { key, .. }) => self.toggle_group(&key),
             Some(DisplayRow::Single { row, .. }) => self.open_row(ctx, row, locate),
-            None => {}
+            Some(DisplayRow::Section(_)) | None => {}
         }
     }
 
@@ -3202,8 +3225,29 @@ impl ShunSeekApp {
         } else {
             self.selected as i32
         };
-        let next = (cur + delta).clamp(0, len as i32 - 1);
-        self.selected = next as usize;
+        let mut next = (cur + delta).clamp(0, len as i32 - 1) as usize;
+        if !self.is_home() && matches!(self.display.get(next), Some(DisplayRow::Section(_))) {
+            let step: i32 = if delta >= 0 { 1 } else { -1 };
+            let mut probe = next as i32 + step;
+            while probe >= 0 && (probe as usize) < len {
+                if !matches!(self.display.get(probe as usize), Some(DisplayRow::Section(_))) {
+                    next = probe as usize;
+                    break;
+                }
+                probe += step;
+            }
+            if matches!(self.display.get(next), Some(DisplayRow::Section(_))) {
+                let mut back = next as i32 - step;
+                while back >= 0 && (back as usize) < len {
+                    if !matches!(self.display.get(back as usize), Some(DisplayRow::Section(_))) {
+                        next = back as usize;
+                        break;
+                    }
+                    back -= step;
+                }
+            }
+        }
+        self.selected = next;
         self.scroll_to_selected = true;
     }
 
@@ -3231,13 +3275,17 @@ impl ShunSeekApp {
                     *totals.entry(r.type_label.as_str()).or_default() += 1;
                 }
             }
-            // 保底集：前 5 条非 High 的下标
+            // 保底集：前 5 条非 High 且非低优/降权项的下标
+            // （垃圾/辅助文件/同名软件副本不再强占前 5 行保底位）
             let mut always: HashSet<usize> = HashSet::new();
             for (i, r) in rows.iter().enumerate() {
                 if always.len() >= 5 {
                     break;
                 }
-                if r.importance != Importance::High {
+                if r.importance != Importance::High
+                    && r.importance != Importance::Low
+                    && !r.demoted
+                {
                     always.insert(i);
                 }
             }
@@ -3343,9 +3391,40 @@ impl ShunSeekApp {
                 indent: false,
             }));
         }
+        // 列表模式视觉分区：当结果同时包含高优应用/工具区与文件区时，
+        // 插入分区标题头，提升视觉扫描效率。
+        if self.fold_active && self.view_mode == ViewMode::List && !display.is_empty() {
+            let split_pos = display.iter().position(|d| match d {
+                DisplayRow::Single { row, .. } => self
+                    .rows
+                    .get(*row)
+                    .map(|r| r.importance != Importance::High)
+                    .unwrap_or(true),
+                DisplayRow::Group { .. } => true,
+                DisplayRow::Section(_) => false,
+            });
+            if let Some(pos) = split_pos {
+                if pos > 0 && pos < display.len() {
+                    display.insert(pos, DisplayRow::Section("文件与目录"));
+                    display.insert(0, DisplayRow::Section("应用与快捷方式"));
+                }
+            }
+        }
         self.display = display;
         if self.selected >= self.display.len() {
             self.selected = self.display.len().saturating_sub(1);
+        }
+        if matches!(
+            self.display.get(self.selected),
+            Some(DisplayRow::Section(_))
+        ) {
+            if let Some(first_ok) = self
+                .display
+                .iter()
+                .position(|d| !matches!(d, DisplayRow::Section(_)))
+            {
+                self.selected = first_ok;
+            }
         }
     }
 
@@ -3391,6 +3470,7 @@ impl ShunSeekApp {
     /// 设置窗口「启动时默认显示」与它共用同一状态与持久化键。
     fn set_view_mode(&mut self, mode: ViewMode) {
         self.view_mode = mode;
+        self.rebuild_display();
         self.save_settings();
     }
 
@@ -3600,6 +3680,7 @@ impl ShunSeekApp {
         {
             let mut u = lock_rec(&self.usage);
             u.record_use(&row.path);
+            u.record_query_use(&self.query, &row.path);
             let _ = u.save();
         }
         // v0.1.22：打开后不再无条件藏进托盘（界面与任务栏图标一起
@@ -3740,7 +3821,14 @@ impl ShunSeekApp {
                         self.move_selection(if *key == Key::PageDown { d } else { -d });
                     }
                     Key::Home => {
-                        self.selected = 0;
+                        self.selected = if self.is_home() {
+                            0
+                        } else {
+                            self.display
+                                .iter()
+                                .position(|d| !matches!(d, DisplayRow::Section(_)))
+                                .unwrap_or(0)
+                        };
                         self.scroll_to_selected = true;
                     }
                     Key::End => {
@@ -3962,7 +4050,10 @@ impl ShunSeekApp {
                 self.selected = if empty_query {
                     usize::MAX
                 } else {
-                    0
+                    self.display
+                        .iter()
+                        .position(|d| !matches!(d, DisplayRow::Section(_)))
+                        .unwrap_or(0)
                 };
                 // 结果集进场动画起点（v0.1.10）：draw_results 按它
                 // 做整组淡入 + 上浮（见 results_born 字段注释）
@@ -6217,6 +6308,7 @@ impl ShunSeekApp {
                 count,
                 expanded,
             } => CellData::Group(key.clone(), label.clone(), *count, *expanded),
+            DisplayRow::Section(_) => return None,
         };
         let rect = cell.shrink(3.0);
         let response = ui.interact(rect, ui.id().with(("grid_cell", idx)), egui::Sense::click());
@@ -6402,7 +6494,7 @@ impl ShunSeekApp {
         match self.display.get(idx).cloned() {
             Some(DisplayRow::Group { key, .. }) => self.toggle_group(&key),
             Some(DisplayRow::Single { row, .. }) => self.open_row(ctx, row, locate),
-            None => {}
+            Some(DisplayRow::Section(_)) | None => {}
         }
     }
 
@@ -6410,6 +6502,11 @@ impl ShunSeekApp {
         // 借用取出（v0.1.6 减负）：Single 的字段是 Copy；Group 只
         // clone 键与标签字符串，不再整行 clone DisplayRow。
         match self.display.get(idx)? {
+            DisplayRow::Section(title) => {
+                let t = *title;
+                self.draw_section_row(ui, t);
+                None
+            }
             DisplayRow::Single { row, indent } => {
                 let (r, i) = (*row, *indent);
                 self.draw_row(ui, r, idx, i)
@@ -6423,6 +6520,32 @@ impl ShunSeekApp {
                 let (k, l, c, e) = (key.clone(), label.clone(), *count, *expanded);
                 self.draw_group_row(ui, idx, &k, &l, c, e)
             }
+        }
+    }
+
+    /// 列表模式分区头：小字标签 + 右侧细分割线，不可选中。
+    fn draw_section_row(&self, ui: &mut egui::Ui, title: &str) {
+        let pal = self.display_pal;
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), ROW_H),
+            egui::Sense::hover(),
+        );
+        let painter = ui.painter_at(rect);
+        let text_pos = egui::pos2(rect.left() + 18.0, rect.center().y + 4.0);
+        let galley = painter.layout_no_wrap(
+            title.to_string(),
+            FontId::proportional(11.5),
+            pal.text_mid,
+        );
+        let text_w = galley.size().x;
+        painter.galley(text_pos - Vec2::new(0.0, galley.size().y * 0.5), galley, pal.text_mid);
+        let line_start = text_pos.x + text_w + 10.0;
+        let line_end = rect.right() - 16.0;
+        if line_end > line_start {
+            painter.line_segment(
+                [egui::pos2(line_start, text_pos.y), egui::pos2(line_end, text_pos.y)],
+                Stroke::new(1.0_f32, fade_alpha(pal.pill_stroke, 0.45)),
+            );
         }
     }
 

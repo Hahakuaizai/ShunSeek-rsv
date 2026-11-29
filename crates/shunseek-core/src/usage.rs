@@ -19,6 +19,8 @@ struct Info {
 
 pub struct UsageStore {
     map: HashMap<String, Info>,
+    /// 查询词 -> 最近在该查询下打开的小写路径（Query 亲和度记忆）。
+    query_prefs: HashMap<String, String>,
     file_path: Option<PathBuf>,
 }
 
@@ -33,6 +35,7 @@ impl UsageStore {
     pub fn load(file_path: Option<PathBuf>) -> UsageStore {
         let mut store = UsageStore {
             map: HashMap::new(),
+            query_prefs: HashMap::new(),
             file_path: file_path.clone(),
         };
         if let Some(p) = &file_path {
@@ -44,7 +47,11 @@ impl UsageStore {
     }
 
     fn parse(&mut self, data: &[u8]) {
-        if data.len() < 12 || &data[0..8] != b"SSKUSG01" {
+        if data.len() < 12 {
+            return;
+        }
+        let magic = &data[0..8];
+        if magic != b"SSKUSG01" && magic != b"SSKUSG02" {
             return;
         }
         let count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
@@ -74,6 +81,36 @@ impl UsageStore {
                 },
             );
         }
+        if magic == b"SSKUSG02" && cur + 4 <= data.len() {
+            let qcount = u32::from_le_bytes(data[cur..cur + 4].try_into().unwrap()) as usize;
+            cur += 4;
+            for _ in 0..qcount {
+                if cur + 4 > data.len() {
+                    return;
+                }
+                let qlen = u32::from_le_bytes(data[cur..cur + 4].try_into().unwrap()) as usize;
+                cur += 4;
+                if cur + qlen + 4 > data.len() {
+                    return;
+                }
+                let q = match std::str::from_utf8(&data[cur..cur + qlen]) {
+                    Ok(s) => s.to_string(),
+                    Err(_) => return,
+                };
+                cur += qlen;
+                let plen = u32::from_le_bytes(data[cur..cur + 4].try_into().unwrap()) as usize;
+                cur += 4;
+                if cur + plen > data.len() {
+                    return;
+                }
+                let p = match std::str::from_utf8(&data[cur..cur + plen]) {
+                    Ok(s) => s.to_string(),
+                    Err(_) => return,
+                };
+                cur += plen;
+                self.query_prefs.insert(q, p);
+            }
+        }
     }
 
     /// 记录一次打开。落盘由调用方在空闲时调 save（避免每次打开都写盘）。
@@ -87,14 +124,45 @@ impl UsageStore {
         info.last_used_unix = now_unix();
     }
 
-    /// 排序加分（路径大小写不敏感，与 C# 版 OrdinalIgnoreCase 一致）。
+    /// 记录用户在特定查询词下选中的结果路径，供下次同查询跨档提权。
+    pub fn record_query_use(&mut self, query: &str, path: &str) {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() || path.is_empty() {
+            return;
+        }
+        if self.query_prefs.len() >= 1024 && !self.query_prefs.contains_key(&q) {
+            if let Some(oldest_k) = self.query_prefs.keys().next().cloned() {
+                self.query_prefs.remove(&oldest_k);
+            }
+        }
+        self.query_prefs.insert(q, path.to_lowercase());
+    }
+
+    /// 判断路径是否为该查询词的历史首选绑定。
+    pub fn is_query_preferred(&self, query: &str, path: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return false;
+        }
+        self.query_prefs
+            .get(&q)
+            .map(|p| p.eq_ignore_ascii_case(path))
+            .unwrap_or(false)
+    }
+
+    /// 排序加分（路径大小写不敏感 + 时间衰减梯度：1h +6、24h +4、7d +2）。
     pub fn boost(&self, path: &str) -> f32 {
         let key = path.to_lowercase();
         match self.map.get(&key) {
             None => 0.0,
             Some(info) => {
-                let mut b = (info.count.min(50) as f32) * 0.2;
-                if now_unix().saturating_sub(info.last_used_unix) < 7 * 24 * 3600 {
+                let mut b = (info.count.min(50) as f32) * 0.25;
+                let age = now_unix().saturating_sub(info.last_used_unix);
+                if age < 3600 {
+                    b += 6.0;
+                } else if age < 24 * 3600 {
+                    b += 4.0;
+                } else if age < 7 * 24 * 3600 {
                     b += 2.0;
                 }
                 b
@@ -116,6 +184,7 @@ impl UsageStore {
     /// 调用方 save 落盘，写出的就是空表，常用统计从零开始。
     pub fn clear(&mut self) {
         self.map.clear();
+        self.query_prefs.clear();
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -125,14 +194,21 @@ impl UsageStore {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut out = Vec::with_capacity(12 + self.map.len() * 32);
-        out.extend_from_slice(b"SSKUSG01");
+        let mut out = Vec::with_capacity(16 + self.map.len() * 32 + self.query_prefs.len() * 32);
+        out.extend_from_slice(b"SSKUSG02");
         out.extend_from_slice(&(self.map.len() as u32).to_le_bytes());
         for (path, info) in &self.map {
             out.extend_from_slice(&(path.len() as u32).to_le_bytes());
             out.extend_from_slice(path.as_bytes());
             out.extend_from_slice(&info.count.to_le_bytes());
             out.extend_from_slice(&info.last_used_unix.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.query_prefs.len() as u32).to_le_bytes());
+        for (q, path) in &self.query_prefs {
+            out.extend_from_slice(&(q.len() as u32).to_le_bytes());
+            out.extend_from_slice(q.as_bytes());
+            out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            out.extend_from_slice(path.as_bytes());
         }
         std::fs::write(p, out)
     }
