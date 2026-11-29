@@ -20,6 +20,12 @@
 //! 频次加分。demoted 标志仍走 Rust 侧的垃圾启发式（哈希名/垃圾
 //! 路径段），只决定 UI 折叠分组、不再扣分。
 //!
+//! 排序（v0.1.9）：匹配档位 tier 是主键（全等 12 > 去扩展名/首字母/
+//! 全拼全等 11 > 名字前缀 10 > 首字母前缀 9 > 词首 8 > 全拼前缀 7 >
+//! 子串 6 > 首字母子串 5 > 全拼子串 4 > 子序列 3），档内才比综合分。
+//! 精确命中不再被类别加权、路径惩罚、名字长度这些零头翻盘——
+//! 「微信.lnk」对查询「微信 / wx / weixin」都压过「微信开发者工具」。
+//!
 //! 增量搜索（v0.1.8）：SearchEngine 可带墓碑（Tombstones）过滤主
 //! 索引的失效条目；search_merged 把主索引与增量小索引两路结果
 //! 合并排序（增量下标偏移到主索引之后）。
@@ -56,6 +62,38 @@ pub struct SearchHit {
     pub demoted: bool,
     /// 是否子序列模糊命中（非连续）：UI 不做连续段高亮。
     pub fuzzy: bool,
+    /// 匹配档位（v0.1.9 排序主键，越大越优先）：排序先比 tier 再比
+    /// score，精确命中永远压过前缀/子串，不再被类别加权、路径惩罚、
+    /// 名字长度这些零头翻盘。档内仍按 score（含使用频次）排。
+    pub tier: u8,
+}
+
+/// 匹配档位常量：全等 12 > 去扩展名全等 / 首字母全等 / 全拼全等 11 >
+/// 名字前缀 / 通配整名 10 > 首字母前缀 9 > 词首 / 目录本身 8 >
+/// 全拼前缀 7 > 子串 / 通配窗口 6 > 首字母子串 5 > 全拼子串 4 > 子序列 3。
+pub const TIER_EXACT: u8 = 12;
+pub const TIER_EXACT_STEM: u8 = 11;
+pub const TIER_PREFIX: u8 = 10;
+pub const TIER_INITIALS_PREFIX: u8 = 9;
+pub const TIER_WORD_START: u8 = 8;
+pub const TIER_PINYIN_PREFIX: u8 = 7;
+pub const TIER_SUBSTRING: u8 = 6;
+pub const TIER_INITIALS_SUB: u8 = 5;
+pub const TIER_PINYIN_SUB: u8 = 4;
+pub const TIER_FUZZY: u8 = 3;
+
+/// 去扩展名后与查询全等（"微信.lnk" 对 "微信"、"WeChat.lnk" 对
+/// "wechat"）。点开头条目（rfind('.') == 0）不剥，整名比。
+fn stem_eq_query(name: &str, q: &str) -> bool {
+    name_stem(name).to_lowercase() == q
+}
+
+/// 名字主干：剥最后一个扩展名；点开头条目（".gitignore"）不剥。
+fn name_stem(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(p) if p > 0 => &name[..p],
+        _ => name,
+    }
 }
 
 /// 搜索范围过滤（v0.1.5）：一组目录根，条目完整路径与任一根做
@@ -620,6 +658,7 @@ impl<'a> SearchEngine<'a> {
                     via_pinyin: false,
                     demoted,
                     fuzzy: false,
+                    tier: TIER_WORD_START,
                 });
                 if local.len() >= 16384 {
                     trim_local(&mut local);
@@ -659,10 +698,10 @@ impl<'a> SearchEngine<'a> {
                 }
                 let name_chars: Vec<char> =
                     store.name(entry).to_lowercase().chars().collect();
-                let base = if wildcard_match(&pat, &name_chars) {
-                    100.0
+                let (base, tier) = if wildcard_match(&pat, &name_chars) {
+                    (100.0, TIER_PREFIX)
                 } else if wildcard_match(&wrapped, &name_chars) {
-                    40.0
+                    (40.0, TIER_SUBSTRING)
                 } else {
                     continue;
                 };
@@ -677,6 +716,7 @@ impl<'a> SearchEngine<'a> {
                     via_pinyin: false,
                     demoted,
                     fuzzy: false,
+                    tier,
                 });
                 if local.len() >= 16384 {
                     trim_local(&mut local);
@@ -735,7 +775,13 @@ impl<'a> SearchEngine<'a> {
                 continue;
             }
             let match_start = pos - name_off[entry] as usize;
-            let (score, demoted) = self.score_match(entry, match_start, false, q);
+            let (score, demoted, tier) = self.score_match(
+                entry,
+                match_start,
+                false,
+                q,
+                name_end - name_off[entry] as usize,
+            );
             matched[entry - start] = true;
             local.push(SearchHit {
                 index: entry as u32,
@@ -746,6 +792,7 @@ impl<'a> SearchEngine<'a> {
                 via_pinyin: false,
                 demoted,
                 fuzzy: false,
+                tier,
             });
             checked += 1;
             if checked % 4096 == 0 && cancelled.load(Ordering::Relaxed) {
@@ -800,7 +847,8 @@ impl<'a> SearchEngine<'a> {
                     continue;
                 }
                 let match_start = pos - init_off[ientry] as usize;
-                let (score, demoted) = self.score_match(ientry, match_start, true, q);
+                let (score, demoted, tier) =
+                    self.score_match(ientry, match_start, true, q, iend - init_off[ientry] as usize);
                 matched[ientry - start] = true;
                 local.push(SearchHit {
                     index: ientry as u32,
@@ -811,6 +859,7 @@ impl<'a> SearchEngine<'a> {
                     via_pinyin: false,
                     demoted,
                     fuzzy: false,
+                    tier,
                 });
                 if local.len() >= 16384 {
                     trim_local(&mut local);
@@ -861,6 +910,7 @@ impl<'a> SearchEngine<'a> {
                         via_pinyin: false,
                         demoted,
                         fuzzy: true,
+                        tier: TIER_FUZZY,
                     });
                     if local.len() >= 16384 {
                         trim_local(&mut local);
@@ -951,9 +1001,20 @@ impl<'a> SearchEngine<'a> {
             if name_chars <= 6 {
                 score += 8.0;
             }
-            if match_at == 0 && full_len == q.len() {
+            let mut stem_full = Vec::new();
+            crate::pinyin::full_into(name_stem(name), &mut stem_full);
+            let pinyin_exact = match_at == 0
+                && (full_len == q.len() || stem_full == q.as_bytes());
+            if pinyin_exact {
                 score += 30.0;
             }
+            let tier = if pinyin_exact {
+                TIER_EXACT_STEM
+            } else if match_at == 0 {
+                TIER_PINYIN_PREFIX
+            } else {
+                TIER_PINYIN_SUB
+            };
             let full_path = store.full_path(entry);
             score += path_penalty(&full_path);
             if let Some(u) = self.usage {
@@ -970,6 +1031,7 @@ impl<'a> SearchEngine<'a> {
                 via_pinyin: true,
                 demoted,
                 fuzzy: false,
+                tier,
             });
             checked += 1;
             if checked % 4096 == 0 && cancelled.load(Ordering::Relaxed) {
@@ -982,28 +1044,46 @@ impl<'a> SearchEngine<'a> {
         local
     }
 
-    /// 返回 (得分, 是否被垃圾降权)。
+    /// 返回 (得分, 是否被垃圾降权, 匹配档位)。
     /// 通道分档（v0.1.8 对齐原版 SearchIndex）：名字 前缀 100 /
     /// 词首 70 / 子串 40；首字母 前缀 80 / 包含 50；全等 +30；
     /// 短名 +8（名字与首字母两通道都有）；子序列 30（在通道处给）。
     /// 综合分 = 通道分 + 类别加权/路径惩罚/哈希惩罚（finish_score）。
+    /// tier（v0.1.9）是排序主键：全等 12、去扩展名全等 / 首字母全等 11、
+    /// 前缀 10、首字母前缀 9、词首 8、子串 6、首字母子串 5。
+    /// channel_len 是命中所在串（名字或首字母串）的字节长度，用来判全等。
     fn score_match(
         &self,
         index: usize,
         match_start_byte: usize,
         via_initials: bool,
         q: &str,
-    ) -> (f32, bool) {
+        channel_len: usize,
+    ) -> (f32, bool, u8) {
         let name = self.store.name(index);
         let name_chars = name.chars().count();
         let name_len = name_chars as f32;
         // 命中位置按「字符数」计。注意 via_initials 时 match_start_byte 是首字母串
         // 里的偏移，绝不能拿去切名字（会对不齐甚至切碎多字节汉字而 panic，
         // v0.1.0 拼音搜不到结果就是这个原因）；首字母串是纯 ASCII，字节偏移即字符数。
-        let (base, match_at) = if via_initials {
+        let (base, match_at, tier) = if via_initials {
+            // 首字母串丢点号（"微信.lnk" → "wxlnk"），不能拿它判全等：
+            // 对名字主干重转首字母再比（"wx" 对 "微信.lnk" 的主干）。
+            let mut buf = Vec::new();
+            crate::pinyin::initials_into(name_stem(name), &mut buf);
+            let exact = match_start_byte == 0
+                && (channel_len == q.len() || buf == q.as_bytes());
+            let tier = if exact {
+                TIER_EXACT_STEM
+            } else if match_start_byte == 0 {
+                TIER_INITIALS_PREFIX
+            } else {
+                TIER_INITIALS_SUB
+            };
             (
                 if match_start_byte == 0 { 80.0 } else { 50.0 },
                 match_start_byte as f32,
+                tier,
             )
         } else {
             // 不切片：按 char_indices 数命中点前的字符数，prev/cur 取命中点前后字符。
@@ -1019,7 +1099,7 @@ impl<'a> SearchEngine<'a> {
                 prev = Some(c);
             }
             let match_at = cnt as f32;
-            let mut tier = if cnt == 0 {
+            let mut tier_score = if cnt == 0 {
                 100.0
             } else if is_word_start(prev, cur) {
                 70.0
@@ -1027,16 +1107,29 @@ impl<'a> SearchEngine<'a> {
                 40.0
             };
             // 全等（原版 ExactBonus）：命中在 0 位且名长 == 查询长
-            if cnt == 0 && name_chars == q.chars().count() {
-                tier += 30.0;
+            let exact = cnt == 0 && name_chars == q.chars().count();
+            if exact {
+                tier_score += 30.0;
             }
-            (tier, match_at)
+            let tier = if exact {
+                TIER_EXACT
+            } else if cnt == 0 && stem_eq_query(name, q) {
+                TIER_EXACT_STEM
+            } else if cnt == 0 {
+                TIER_PREFIX
+            } else if is_word_start(prev, cur) {
+                TIER_WORD_START
+            } else {
+                TIER_SUBSTRING
+            };
+            (tier_score, match_at, tier)
         };
         let mut score = base - match_at * 0.1 - name_len * 0.01;
         if name_chars <= 6 {
             score += 8.0; // 短名加分（原版 ShortNameBonus，两通道同规）
         }
-        self.finish_score(index, score)
+        let (score, demoted) = self.finish_score(index, score);
+        (score, demoted, tier)
     }
 
     /// 通道分之上的综合调整（v0.1.8 对齐原版）：类别加权
@@ -1184,7 +1277,8 @@ pub fn search_merged(
     hits
 }
 
-/// 统一排序 + 截断：分数降序为主键；同分依次按路径深度升序、
+/// 统一排序 + 截断（v0.1.9）：匹配档位 tier 降序为主键——精确命中
+/// 永远在前缀/子串之前，档内再按分数降序；同分依次按路径深度升序、
 /// 名字长度升序、原索引序。次级键由 key 解析器按统一索引给出
 ///（合并搜索时跨两个 store 解析），每条只算一次。
 fn sort_truncate(
@@ -1200,9 +1294,13 @@ fn sort_truncate(
         })
         .collect();
     keyed.sort_by(|a, b| {
-        b.0.score
-            .partial_cmp(&a.0.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        b.0.tier
+            .cmp(&a.0.tier)
+            .then_with(|| {
+                b.0.score
+                    .partial_cmp(&a.0.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.0.index.cmp(&b.0.index))
@@ -1250,7 +1348,12 @@ fn anchor_positions(segment: &[u8], qb: &[u8]) -> Vec<usize> {
 }
 
 fn trim_local(local: &mut Vec<SearchHit>) {
-    local.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    // 截断也按档位优先：防爆丢弃时先丢低档，精确命中不被子串海量挤掉
+    local.sort_by(|a, b| {
+        b.tier
+            .cmp(&a.tier)
+            .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+    });
     local.truncate(4096);
 }
 
@@ -1499,12 +1602,10 @@ mod tests {
 
     #[test]
     fn match_tiers_ordering() {
-        // v0.1.8 原版数值下的五档排序：全等（100+30+短名 8）>
-        // 前缀（100）> 首字母前缀（80，"s-e-e-k" 的首字母串恰为
-        // "seek"）> 子串（40，"aseekb" 命中位 1 扣 0.1 略胜
-        // "ShunSeek" 命中位 4 扣 0.4；原版无驼峰词首规则，Seek
-        // 不算词首）。子序列档（30）在本用例不出现（"s-e-e-k"
-        // 已被首字母通道收走）。
+        // v0.1.9 档位主键排序：全等 seek（12）> 首字母全等 s-e-e-k
+        //（11，首字母串恰为 "seek"）> 前缀 seektool（10）> 子串
+        // aseekb / ShunSeek（6，档内按分：aseekb 命中位 1 扣 0.1
+        // 略胜 ShunSeek 命中位 4 扣 0.4；原版无驼峰词首规则）。
         let store = store_of(&[
             ("s-e-e-k", "C:\\x", Category::Other),
             ("aseekb", "C:\\x", Category::Other),
@@ -1517,9 +1618,67 @@ mod tests {
         let got = names(&store, &hits);
         assert_eq!(
             got,
-            vec!["seek", "seektool", "s-e-e-k", "aseekb", "ShunSeek"],
+            vec!["seek", "s-e-e-k", "seektool", "aseekb", "ShunSeek"],
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn exact_stem_shortcut_beats_prefix_apps() {
+        // 复刻真机截图：搜「微信」时开始菜单快捷方式「微信.lnk」
+        //（去扩展名全等）必须排第一，压过前缀命中的「微信开发者
+        // 工具」「微信输入法」和子串命中的缓存文件夹——哪怕快捷方式
+        // 路径深、吃满路径惩罚。wx / weixin 两条拼音通道同理。
+        let store = store_of(&[
+            ("微信开发者工具", "E:\\Apps\\WeChatDevTools", Category::App),
+            (
+                "微信.lnk",
+                "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\微信",
+                Category::Shortcut,
+            ),
+            ("微信输入法", "E:\\Apps\\WeType", Category::App),
+            ("微信图片_20261121", "C:\\Users\\me\\Pictures", Category::Image),
+            ("xwechat_files", "D:\\xwechat_files", Category::Folder),
+        ]);
+        let engine = SearchEngine::new(&store, None);
+        for q in ["微信", "wx", "weixin"] {
+            let hits = engine.search(q, None, 100, &AtomicBool::new(false));
+            assert_eq!(
+                store.name(hits[0].index as usize),
+                "微信.lnk",
+                "query {q} 应精确快捷方式置顶：{:?}",
+                names(&store, &hits)
+            );
+        }
+        // 名字通道：去扩展名全等档（11）> 前缀档（10）
+        let hits = engine.search("微信", None, 100, &AtomicBool::new(false));
+        let lnk = hits
+            .iter()
+            .find(|h| store.name(h.index as usize) == "微信.lnk")
+            .unwrap();
+        let dev = hits
+            .iter()
+            .find(|h| store.name(h.index as usize) == "微信开发者工具")
+            .unwrap();
+        assert_eq!(lnk.tier, TIER_EXACT_STEM);
+        assert_eq!(dev.tier, TIER_PREFIX);
+    }
+
+    #[test]
+    fn exact_stem_english_shortcut() {
+        // 英文名同理：WeChat.lnk 对 wechat 是去扩展名全等，
+        // 压过前缀命中的 WeChatAppEx.exe（哪怕后者是 App 类别）。
+        let store = store_of(&[
+            ("WeChatAppEx.exe", "E:\\Apps\\WeChat", Category::App),
+            (
+                "WeChat.lnk",
+                "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\微信",
+                Category::Shortcut,
+            ),
+        ]);
+        let engine = SearchEngine::new(&store, None);
+        let hits = engine.search("wechat", None, 100, &AtomicBool::new(false));
+        assert_eq!(store.name(hits[0].index as usize), "WeChat.lnk");
     }
 
     #[test]
